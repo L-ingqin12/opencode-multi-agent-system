@@ -11,96 +11,158 @@
  * }
  */
 
-// 质量门控规则
+// ─── 工具函数 ──────────────────────────────────
+
+function extractCodeBlocks(output) {
+  return (output.match(/```[\s\S]*?```/g) || []);
+}
+
+function countCodeLines(output) {
+  const blocks = extractCodeBlocks(output);
+  return blocks.reduce((sum, block) => {
+    const lines = block.split('\n');
+    // 跳过第一行 (语言标识) 和最后一行 (结尾 ```)
+    const codeOnly = lines.slice(1, -1).filter(l => l.trim() && !l.trim().startsWith('//') && !l.trim().startsWith('#'));
+    return sum + codeOnly.length;
+  }, 0);
+}
+
+function hasAnyCode(output) {
+  return countCodeLines(output) >= 2; // 至少有 2 行有效代码
+}
+
+function textLength(output) {
+  // 去掉代码块后的纯文本长度
+  return output.replace(/```[\s\S]*?```/g, '').replace(/\s+/g, ' ').trim().length;
+}
+
+function isReviewLike(output) {
+  // 检测是否像审查报告（有审查/问题/漏洞关键词）
+  const reviewKeywords = /审查|问题|漏洞|风险|bug|issue|vuln|CWE|OWASP|安全|修复|建议|refactor/i;
+  const findingPattern = /\[S-\d+\]|\[CRIT-\d+\]|\[W-\d+\]|\[N-\d+\]|CWE-\d+|🔴|🟡|🟠/;
+  return reviewKeywords.test(output) || findingPattern.test(output);
+}
+
+function hasFindingsWithLineRefs(output) {
+  // 检查是否有 file:line 或 file line 格式的引用
+  return /\S+\.\w{1,6}:\d+/m.test(output) ||
+         /\S+\.\w{1,6}\s+(line|行)\s*\d+/i.test(output);
+}
+
+// 代码生成类 — 始终期望产出代码
+const ALWAYS_CODE = ['test-writer', 'refactor-specialist', 'debugger'];
+
+// ─── 门控规则 ──────────────────────────────────
+
 const GATES = {
-  // 代码生成类子智能体
   code_generators: {
     agents: ['test-writer', 'refactor-specialist', 'debugger', 'doc-writer'],
     checks: [
       {
         id: 'syntax',
         severity: 'BLOCKER',
-        description: '代码语法检查',
-        check(output) {
-          // 检查是否有明显的语法错误标记
-          const codeBlocks = extractCodeBlocks(output);
-          if (codeBlocks.length === 0 && expectsCode(output)) {
-            return { pass: false, reason: '输出中没有找到代码块' };
+        description: '必须有实际代码或内容产出',
+        check(output, agentName) {
+          const textLen = textLength(output);
+          const hasCode = hasAnyCode(output);
+
+          // test-writer/refactor/debugger: 必须有代码
+          if (ALWAYS_CODE.includes(agentName)) {
+            if (!hasCode) {
+              if (textLen < 50) {
+                return { pass: false, reason: '输出过短且无有效代码块（可能未执行任务）' };
+              }
+              return { pass: false, reason: '缺少代码块 — 作为代码生成类智能体必须产出代码' };
+            }
           }
+
+          // doc-writer: 代码或足够长的文档内容都行
+          if (agentName === 'doc-writer') {
+            if (!hasCode && textLen < 80) {
+              return { pass: false, reason: `输出过短 (${textLen} chars)，文档产出不足` };
+            }
+          }
+
           return { pass: true };
         }
       },
       {
         id: 'completeness',
         severity: 'BLOCKER',
-        description: '输出完整性检查',
-        check(output) {
+        description: '检查输出完整性',
+        check(output, agentName) {
           const issues = [];
-          // 检查是否有说明但没有实际代码
-          if (hasDescription(output) && !hasCodeOrContent(output)) {
-            issues.push('只包含文字描述，缺少实际代码/文档内容');
+
+          // TODO 占位符 + 几乎无代码
+          if (/TODO|FIXME|XXX|TBD/i.test(output) && countCodeLines(output) < 3) {
+            issues.push('包含未实现的占位符 (TODO/FIXME/TBD)，缺少实际实现');
           }
-          // 检查是否有明显的 TODO/占位符
-          if (output.includes('TODO') && countCodeLines(output) < 3) {
-            issues.push('包含 TODO 占位符但缺少实际实现');
+
+          // 大段文字但无代码（仅对 ALWAYS_CODE 类型，doc-writer 豁免）
+          if (ALWAYS_CODE.includes(agentName)) {
+            const blocks = extractCodeBlocks(output);
+            const textOnly = textLength(output);
+            if (textOnly > 80 && blocks.length === 0) {
+              issues.push('大量文字描述但无任何代码块 — 预期有可运行的代码');
+            }
           }
+
           return issues.length === 0
             ? { pass: true }
             : { pass: false, reason: issues.join('; ') };
-        }
-      },
-      {
-        id: 'no_hallucination',
-        severity: 'BLOCKER',
-        description: '防止幻觉引用',
-        check(output) {
-          // 提取 require/import 语句中的模块名
-          const imports = extractImports(output);
-          const nonExistent = imports.filter(mod => {
-            if (mod.startsWith('/') || mod.startsWith('./') || mod.startsWith('../')) {
-              // 本地文件路径 — 不做静态检查 (运行时 by orchestrator)
-              return false;
-            }
-            // 外部模块 — 可以在这里检查 npm registry
-            return false; // 占位: 实际实现可以查询 npm registry
-          });
-          return nonExistent.length === 0
-            ? { pass: true }
-            : { pass: false, reason: `可能不存在的模块: ${nonExistent.join(', ')}` };
         }
       }
     ]
   },
 
-  // 分析类子智能体
   analyzers: {
     agents: ['code-reviewer', 'security-auditor'],
     checks: [
       {
         id: 'specificity',
         severity: 'BLOCKER',
-        description: '发现必须引用具体行号',
+        description: '审查发现必须具体（有行号或代码引用）',
         check(output) {
-          // 检查是否包含 file:line 格式的引用
-          const hasSpecificRefs = /\S+:\d+/.test(output);
-          const hasFindings = /\[S-\d+\]|\[CRIT-\d+\]|\[W-\d+\]/.test(output);
-          if (hasFindings && !hasSpecificRefs) {
-            return { pass: false, reason: '发现问题但未引用具体文件路径和行号' };
+          const isReview = isReviewLike(output);
+          const hasRefs = hasFindingsWithLineRefs(output);
+          const hasCodeBlocks = extractCodeBlocks(output).length > 0;
+
+          // 如果读起来像审查报告，但没有任何具体引用 → 太模糊
+          if (isReview && !hasRefs && !hasCodeBlocks) {
+            return {
+              pass: false,
+              reason: '审查输出缺乏具体引用 — 需要 file:line 格式的行号或代码片段'
+            };
           }
+
+          // 有具体引用 + 代码块 → 无论长度多少都通过（高质量输出）
+          if (hasRefs && hasCodeBlocks) {
+            return { pass: true };
+          }
+
+          // 如果输出很短，像是没有完成审查
+          if (textLength(output) < 60) {
+            return { pass: false, reason: `审查输出过短 (${textLength(output)} chars)` };
+          }
+
           return { pass: true };
         }
       },
       {
         id: 'actionable',
         severity: 'WARNING',
-        description: '每个问题应有修复建议',
+        description: '每个严重问题应有修复建议',
         check(output) {
-          // 检查修复建议块
-          const fixBlocks = (output.match(/```diff[\s\S]*?```/g) || []).length;
+          const diffBlocks = (output.match(/```diff[\s\S]*?```/g) || []).length;
           const findings = (output.match(/\[S-\d+\]|\[CRIT-\d+\]/g) || []).length;
-          if (findings > 0 && fixBlocks < findings * 0.5) {
-            return { pass: false, reason: `${findings} 个问题但只有 ${fixBlocks} 个修复建议` };
+
+          if (findings > 0 && diffBlocks === 0) {
+            return {
+              pass: false,
+              reason: `${findings} 个严重问题但无修复建议 (diff 块) — 分析类输出应包含可操作的修复`
+            };
           }
+
           return { pass: true };
         }
       }
@@ -108,54 +170,28 @@ const GATES = {
   }
 };
 
-// 状态追踪
-const taskStates = new Map();
+// ─── 状态追踪 ──────────────────────────────────
 
+const taskStates = new Map();
 const MAX_RETRIES = 3;
 const SAME_FAILURE_THRESHOLD = 2;
 
-function extractCodeBlocks(output) {
-  return (output.match(/```[\s\S]*?```/g) || []);
-}
-
-function expectsCode(output) {
-  // 如果输出中提到"生成"、"编写"、"实现"则期望有代码
-  return /生成|编写|实现|创建|添加|修改/.test(output);
-}
-
-function hasDescription(output) {
-  return output.length > 100;
-}
-
-function hasCodeOrContent(output) {
-  return extractCodeBlocks(output).length > 0;
-}
-
-function countCodeLines(output) {
-  const blocks = extractCodeBlocks(output);
-  return blocks.reduce((sum, block) => sum + block.split('\n').length, 0);
-}
-
-function extractImports(output) {
-  const requireRe = /require\(['"]([^'"]+)['"]\)/g;
-  const importRe = /import .* from ['"]([^'"]+)['"]/g;
-  const modules = [];
-  let match;
-  while ((match = requireRe.exec(output)) !== null) modules.push(match[1]);
-  while ((match = importRe.exec(output)) !== null) modules.push(match[1]);
-  return modules;
-}
+// ─── 核心函数 ──────────────────────────────────
 
 /**
  * 运行质量门控
- * @param {string} agentName — 子智能体名称
- * @param {string} output — 子智能体输出
- * @param {number} retryCount — 当前重试次数
- * @param {string[]} previousFailures — 上轮失败的门控 ID
- * @returns {{ pass: boolean, failures: object[], action: 'ACCEPT'|'RETRY'|'ESCALATE' }}
  */
 function runQualityGates(agentName, output, retryCount, previousFailures) {
-  // 找到适用的规则集
+  // 非子智能体不检查
+  const allAgents = [
+    ...GATES.code_generators.agents,
+    ...GATES.analyzers.agents
+  ];
+  if (!allAgents.includes(agentName)) {
+    return { pass: true, failures: [], action: 'ACCEPT' };
+  }
+
+  // 找到适用规则集
   let rules;
   if (GATES.code_generators.agents.includes(agentName)) {
     rules = GATES.code_generators.checks;
@@ -165,9 +201,10 @@ function runQualityGates(agentName, output, retryCount, previousFailures) {
     return { pass: true, failures: [], action: 'ACCEPT' };
   }
 
+  // 执行所有门控
   const failures = [];
   for (const rule of rules) {
-    const result = rule.check(output);
+    const result = rule.check(output, agentName);
     if (!result.pass) {
       failures.push({
         gate: rule.id,
@@ -179,32 +216,38 @@ function runQualityGates(agentName, output, retryCount, previousFailures) {
 
   const blockers = failures.filter(f => f.severity === 'BLOCKER');
 
+  // 无阻塞问题 → 通过
   if (blockers.length === 0) {
     return { pass: true, failures, action: 'ACCEPT' };
   }
 
-  // 死循环检测: 同一门控连续失败
+  // ─── 不通过时的分支判断 ───
+
+  // 死循环检测: 同一组门控连续失败
   const currentGateIds = blockers.map(f => f.gate).sort().join(',');
   const previousGateIds = (previousFailures || []).sort().join(',');
 
-  if (currentGateIds === previousGateIds && retryCount >= SAME_FAILURE_THRESHOLD - 1) {
+  if (currentGateIds === previousGateIds) {
+    // 同一组门控连续失败 → 死循环
     return {
       pass: false,
       failures: blockers,
       action: 'ESCALATE',
-      reason: `连续 ${retryCount + 1} 次失败于相同门控: ${currentGateIds}`
+      reason: `死循环检测: 连续失败于相同门控 [${currentGateIds}]，继续重试无法改善。请人工介入。`
     };
   }
 
+  // 超过最大重试次数
   if (retryCount >= MAX_RETRIES) {
     return {
       pass: false,
       failures: blockers,
       action: 'ESCALATE',
-      reason: `超过最大重试次数 (${MAX_RETRIES})`
+      reason: `已重试 ${retryCount} 次（上限 ${MAX_RETRIES}），仍未通过门控 [${currentGateIds}]`
     };
   }
 
+  // 可重试
   return {
     pass: false,
     failures: blockers,
@@ -214,7 +257,7 @@ function runQualityGates(agentName, output, retryCount, previousFailures) {
 }
 
 /**
- * 构建 RETRY 反馈文本，追加到子智能体的 prompt 中
+ * 构建 RETRY 反馈文本
  */
 function buildRetryFeedback(failures) {
   const blockers = failures.filter(f => f.severity === 'BLOCKER');
@@ -230,7 +273,7 @@ function buildRetryFeedback(failures) {
   }
 
   if (warnings.length > 0) {
-    feedback += '### 改进建议:\n';
+    feedback += '\n### 改进建议:\n';
     warnings.forEach(f => {
       feedback += `- [GATE:${f.gate}] ${f.reason}\n`;
     });
@@ -241,7 +284,6 @@ function buildRetryFeedback(failures) {
   return feedback;
 }
 
-// 导出给 OpenCode hook 系统使用
 module.exports = {
   GATES,
   runQualityGates,
